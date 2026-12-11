@@ -545,12 +545,26 @@ async def _get_proc(cmd):
     # at the moment this is the only halfway surefire method to accomplish this
     #  task. shamelessly stolen from
     # https://codereview.stackexchange.com/questions/183091/start-a-sub-process-with-sudo-as-head-of-new-process-group-kill-it-after-time
+    # Match the server process by its per-user tmpdir: the full command line
+    # differs from `cmd` (sudo/shell wrapping, env expansion), the tmpdir does not.
+    tmpdir = next((t for t in cmd.split() if t.startswith("-Djava.io.tmpdir=")), None)
+    if tmpdir is None:
+        raise RuntimeError("no -Djava.io.tmpdir argument in command " + cmd)
+    matches = []
     for pid in psutil.pids():
-        proc = psutil.Process(pid)
-        if cmd == " ".join(proc.cmdline()):
-            logger.debug("PID for the started storm-webdav server found: %d", pid)
-            return proc
-    raise RuntimeError("process with full command " + cmd + "does not exist.")
+        try:
+            proc = psutil.Process(pid)
+            if tmpdir in proc.cmdline():
+                matches.append((proc.create_time(), proc))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    if not matches:
+        raise RuntimeError("no process found with " + tmpdir)
+    # sudo and its java child both match; take the newest, so a leftover
+    # instance of the same user from an earlier run is not picked
+    proc = max(matches, key=lambda m: m[0])[1]
+    logger.debug("PID for the started storm-webdav server found: %d", proc.pid)
+    return proc
 
 
 async def _stop_webdav_instance(username, state, condition):
@@ -968,7 +982,7 @@ async def storm_webdav_state(
                     if state[user] == "STARTING":
                         state[user] = "NOT RUNNING"
                     async with app.state.state_lock:
-                        app.state.session_state.pop(user)
+                        app.state.session_state.pop(user, None)
                         await save_session_state()
                     logger.debug("The unresponsive webdav instance is removed.")
                     return None, -1, user
