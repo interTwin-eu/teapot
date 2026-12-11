@@ -984,6 +984,7 @@ async def storm_webdav_state(
                     + str(port)
                     + "/",
                     verify=context1,
+                    timeout=httpx.Timeout(connect=5.0, read=30.0, write=5.0, pool=5.0),
                 )
                 if resp.status_code >= 200:
                     running = True
