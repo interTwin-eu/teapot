@@ -4,6 +4,7 @@ import configparser
 import csv
 import datetime
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import re
 import socket
 import ssl
 import subprocess
+import time
 from contextlib import asynccontextmanager
 from os.path import exists
 from pathlib import Path
@@ -41,6 +43,7 @@ config.read("/etc/teapot/config.ini")
 OFFLINE_VERIFICATION = config["Teapot"].getboolean(
     "offline_verification", fallback=False
 )
+USERINFO_ENABLED = config["Teapot"].getboolean("userinfo", fallback=False)
 TRUSTED_OPS = [
     op.strip() for op in config["Teapot"]["trusted_OP"].split(",") if op.strip()
 ]
@@ -123,6 +126,82 @@ async def verify_token(request):
         raise HTTPException(status_code=401, detail="Invalid bearer token") from None
 
 
+# Userinfo enrichment: username and entitlements for OPs that keep them out of
+# the access token (e.g. EGI Check-in, LS AAI). Opt-in via userinfo = true.
+_USERINFO_TIMEOUT = config["Teapot"].getfloat("userinfo_timeout", fallback=5.0)
+REQUIRED_ENTITLEMENTS = {
+    e.strip()
+    for e in config["Teapot"].get("required_entitlements", fallback="").split(",")
+    if e.strip()
+}
+SUB_MAPPING_FILE = config["Teapot"].get("sub_mapping_file", fallback=None)
+_POSIX_USER = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
+_USERINFO_CACHE_MAX = 1000
+_userinfo_cache = {}  # sha256(token) -> (exp, userinfo), insertion-ordered
+
+
+def _is_posix(name):
+    return isinstance(name, str) and _POSIX_USER.fullmatch(name) is not None
+
+
+def _entitlements(d):
+    value = d.get("entitlements") or d.get("eduperson_entitlement")
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return value.split()
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return value
+    raise HTTPException(status_code=401, detail="Invalid entitlement claim")
+
+
+def sub_override(sub, iss):
+    """Local username for an allow-listed sub (sub,iss,username per line), or None."""
+    if not SUB_MAPPING_FILE or not exists(SUB_MAPPING_FILE):
+        return None
+    issuers = {iss, iss.rstrip("/"), iss.rstrip("/") + "/"}
+    with open(SUB_MAPPING_FILE, newline="") as f:
+        for row in csv.reader(f):
+            row = [c.strip() for c in row]
+            if len(row) != 3 or row[0].startswith("#"):
+                continue
+            if row[0] == sub and row[1] in issuers:
+                return row[2]
+    return None
+
+
+async def fetch_userinfo(token, sub, iss, exp):
+    """Userinfo for the token, cached until exp. Any failure denies (403)."""
+    key = hashlib.sha256(token.encode()).hexdigest()
+    now = time.time()
+    hit = _userinfo_cache.get(key)
+    if hit and hit[0] > now:
+        return hit[1]
+    url = _op_metadata.get(_op_key(iss), {}).get("userinfo_endpoint")
+    if not url:
+        raise HTTPException(status_code=403, detail="No userinfo endpoint")
+    try:
+        async with httpx.AsyncClient(
+            verify=_TLS_CONTEXT, timeout=_USERINFO_TIMEOUT
+        ) as http:
+            resp = await http.get(url, headers={"Authorization": f"Bearer {token}"})
+        resp.raise_for_status()
+        info = resp.json()
+    except (httpx.HTTPError, ValueError) as e:
+        logger.warning("userinfo lookup failed for sub=%s: %s", sub, e)
+        raise HTTPException(status_code=403, detail="userinfo lookup failed") from None
+    if not isinstance(info, dict) or info.get("sub") != sub:
+        logger.warning("userinfo sub mismatch for sub=%s", sub)
+        raise HTTPException(status_code=403, detail="userinfo sub mismatch")
+    if len(_userinfo_cache) >= _USERINFO_CACHE_MAX:
+        for k in [k for k, (e, _) in _userinfo_cache.items() if e <= now]:
+            del _userinfo_cache[k]
+        while len(_userinfo_cache) >= _USERINFO_CACHE_MAX:
+            del _userinfo_cache[next(iter(_userinfo_cache))]  # drop oldest
+    _userinfo_cache[key] = (float(exp), info)
+    return info
+
+
 # lifespan function for startup and shutdown functions
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -147,7 +226,7 @@ async def lifespan(app: FastAPI):
     Note: This function is typically used as a lifespan event handler for the
     FastAPI application.
     """
-    if OFFLINE_VERIFICATION:
+    if OFFLINE_VERIFICATION or USERINFO_ENABLED:
         await discover_trusted_ops()
     await load_session_state()
     try:
@@ -935,9 +1014,9 @@ async def _map_fed_to_local(sub, iss, eduperson_entitlement, preferred_username)
 
     elif mapping == "KEYCLOAK":
         username = preferred_username
-        if not username:
+        if not _is_posix(username):
             raise RuntimeError(
-                "User with sub %s has no matching preferred_username; "
+                "User with sub %s has no valid preferred_username; "
                 "cannot determine local username." % sub
             )
         return username, None
@@ -1257,6 +1336,7 @@ async def root(request: Request):
         claims = flaat.get_user_infos_from_request(request)
         if not claims:
             raise HTTPException(status_code=403)
+    token = request.headers.get("authorization", "").partition(" ")[2].strip()
 
     sub = claims.get("sub")
     iss = claims.get("iss")
@@ -1268,7 +1348,33 @@ async def root(request: Request):
     if mapping == "VO":
         eduperson_entitlement = claims.get("eduperson_entitlement")
     elif mapping == "KEYCLOAK":
-        preferred_username = claims.get("preferred_username")
+        override = sub_override(sub, iss)
+        if override:
+            # allow-listed client (service accounts without username/entitlements)
+            preferred_username = override
+            logger.info("sub=%s mapped via %s to %s", sub, SUB_MAPPING_FILE, override)
+        else:
+            preferred_username = claims.get("preferred_username")
+            entitlements = _entitlements(claims)
+            if USERINFO_ENABLED and (
+                not _is_posix(preferred_username)
+                or (REQUIRED_ENTITLEMENTS and not entitlements)
+            ):
+                info = await fetch_userinfo(
+                    token, sub, iss, claims.get("exp") or time.time() + 300
+                )
+                if not _is_posix(preferred_username):
+                    preferred_username = info.get("preferred_username")
+                if not entitlements:
+                    entitlements = _entitlements(info)
+            if REQUIRED_ENTITLEMENTS:
+                matched = REQUIRED_ENTITLEMENTS.intersection(entitlements)
+                if not matched:
+                    logger.warning("sub=%s denied: no required entitlement", sub)
+                    raise HTTPException(
+                        status_code=403, detail="Missing required entitlement"
+                    )
+                logger.info("sub=%s entitlement=%s", sub, sorted(matched)[0])
 
     logger.info("authenticated sub=%s iss=%s user=%s", sub, iss, preferred_username)
 

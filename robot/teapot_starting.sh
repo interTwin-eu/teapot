@@ -19,4 +19,8 @@ if [ "${TEAPOT_OFFLINE_VERIFICATION:-false}" = "true" ]; then
   sed -i "s/^# offline_verification = true/offline_verification = true/" /etc/teapot/config.ini
 fi
 
+if [ -n "${TEAPOT_REQUIRED_ENTITLEMENTS:-}" ]; then
+  sed -i "s|^# required_entitlements = .*|required_entitlements = ${TEAPOT_REQUIRED_ENTITLEMENTS}|" /etc/teapot/config.ini
+fi
+
 exec python3 teapot.py
