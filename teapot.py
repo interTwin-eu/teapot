@@ -19,6 +19,7 @@ from stat import S_IRGRP, S_IRWXO, S_IRWXU, S_IXGRP
 
 import anyio
 import httpx
+import jwt
 import psutil
 import uvicorn
 from alise import Alise
@@ -27,12 +28,99 @@ from fastapi.security import HTTPBearer
 from flaat.config import AccessLevel
 from flaat.fastapi import Flaat
 from flaat.requirements import HasSubIss
+from jwt import PyJWKClient
 from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse
 from vo_mapping import VOMapping
 
 config = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
 config.read("/etc/teapot/config.ini")
+
+# Opt-in: verify bearer JWTs offline against the trusted OPs' JWKS instead of
+# flaat's userinfo/introspection call.
+OFFLINE_VERIFICATION = config["Teapot"].getboolean(
+    "offline_verification", fallback=False
+)
+TRUSTED_OPS = [
+    op.strip() for op in config["Teapot"]["trusted_OP"].split(",") if op.strip()
+]
+_TLS_CONTEXT = ssl.create_default_context()  # system trust store (Debian and RHEL)
+_DISCOVERY_RETRIES = 12
+_DISCOVERY_INTERVAL_SEC = 5
+# Asymmetric algorithms only (no HS*), so a JWKS key can never act as an HMAC secret
+_JWT_ALGORITHMS = ["RS256", "RS384", "RS512", "ES256", "ES384", "PS256", "PS384"]
+_JWT_LEEWAY_SEC = 30  # tolerated clock skew for exp/nbf/iat
+EXPECTED_AUDIENCE = config["Teapot"].get("audience", fallback=None)
+_op_metadata = {}  # issuer (without trailing slash) -> OIDC discovery document
+_jwk_clients = {}  # issuer (without trailing slash) -> PyJWKClient
+
+
+def _op_key(iss):
+    return iss.rstrip("/") if isinstance(iss, str) else None
+
+
+async def discover_trusted_ops():
+    """Fetch the OIDC discovery document of every trusted OP, with retries."""
+    async with httpx.AsyncClient(verify=_TLS_CONTEXT, timeout=10) as http:
+        for op in TRUSTED_OPS:
+            url = f"{op.rstrip('/')}/.well-known/openid-configuration"
+            for attempt in range(1, _DISCOVERY_RETRIES + 1):
+                try:
+                    resp = await http.get(url)
+                    resp.raise_for_status()
+                    metadata = resp.json()
+                    break
+                except (httpx.HTTPError, ValueError):
+                    if attempt == _DISCOVERY_RETRIES:
+                        logger.critical(
+                            "OIDC discovery failed for %s", url, exc_info=True
+                        )
+                        raise
+                    logger.warning(
+                        "OIDC discovery attempt %d/%d failed for %s, retrying in %ds",
+                        attempt,
+                        _DISCOVERY_RETRIES,
+                        url,
+                        _DISCOVERY_INTERVAL_SEC,
+                    )
+                    await asyncio.sleep(_DISCOVERY_INTERVAL_SEC)
+            _op_metadata[_op_key(op)] = metadata
+            if OFFLINE_VERIFICATION:
+                _jwk_clients[_op_key(op)] = PyJWKClient(metadata["jwks_uri"])
+
+
+async def verify_token(request):
+    """Verify the bearer JWT offline against its trusted OP; return the claims."""
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(status_code=401, detail="No bearer token")
+    try:
+        # The unverified iss only selects the trusted OP; decode() then checks
+        # it against the issuer that OP advertises in its discovery document.
+        iss = jwt.decode(token, options={"verify_signature": False}).get("iss")
+        op = _op_key(iss)
+        jwk_client = _jwk_clients.get(op)
+        if jwk_client is None:
+            raise jwt.InvalidIssuerError("issuer is not a trusted OP")
+        signing_key = (
+            await anyio.to_thread.run_sync(jwk_client.get_signing_key_from_jwt, token)
+        ).key
+        return jwt.decode(
+            token,
+            signing_key,
+            algorithms=_JWT_ALGORITHMS,
+            issuer=_op_metadata[op].get("issuer", iss),
+            leeway=_JWT_LEEWAY_SEC,
+            audience=EXPECTED_AUDIENCE,
+            options={
+                "verify_aud": bool(EXPECTED_AUDIENCE),
+                "require": ["exp", "iss", "sub"],
+            },
+        )
+    except jwt.PyJWTError as e:
+        logger.warning("JWT verification failed: %s", e)
+        raise HTTPException(status_code=401, detail="Invalid bearer token") from None
 
 
 # lifespan function for startup and shutdown functions
@@ -59,6 +147,8 @@ async def lifespan(app: FastAPI):
     Note: This function is typically used as a lifespan event handler for the
     FastAPI application.
     """
+    if OFFLINE_VERIFICATION:
+        await discover_trusted_ops()
     await load_session_state()
     try:
         loop = asyncio.get_event_loop()
@@ -87,6 +177,12 @@ security = HTTPBearer()
 flaat.set_access_levels([AccessLevel("user", HasSubIss())])
 
 flaat.set_trusted_OP_list(config["Teapot"]["trusted_OP"].split(", "))
+
+
+def _authenticate(func):
+    """flaat by default; offline JWT verification if offline_verification = true."""
+    return func if OFFLINE_VERIFICATION else flaat.is_authenticated()(func)
+
 
 # logging
 logging.basicConfig(
@@ -1143,49 +1239,38 @@ def get_encoding_from_headers(headers):
         "MOVE",
     ],
 )
-@flaat.is_authenticated()
+@_authenticate
 async def root(request: Request):
     """
-    This function serves as the root endpoint for the application.
-    It authenticates users using the flaat library and handles requests
-    accordingly.
+    Root endpoint. Authenticates the bearer token with flaat (default) or, with
+    offline_verification = true, verifies the JWT offline against the trusted
+    OP's JWKS (signature, iss, exp, sub; aud if audience is set). Then maps it
+    to a local user and proxies the request to that user's StoRM-WebDAV instance.
 
-    Parameters:
-        filepath (str): The path requested by the client.
-        request (Request): The HTTP request object.
-        response (Response): The HTTP response object.
-
-    Returns:
-        StreamingResponse: The response to the client's request.
+    Offline verification is needed for FTS, which presents RFC 8693
+    token-exchanged tokens: on EGI Check-in these are valid signed JWTs, but
+    userinfo returns 401 and introspection reports active=false.
     """
-    # get data from userinfo endpoint
-    user_infos = flaat.get_user_infos_from_request(request)
-    if not user_infos:
-        raise HTTPException(status_code=403)
+    if OFFLINE_VERIFICATION:
+        claims = await verify_token(request)
+    else:
+        claims = flaat.get_user_infos_from_request(request)
+        if not claims:
+            raise HTTPException(status_code=403)
 
-    logger.info("user's sub is: %s", user_infos["sub"])
-    sub = user_infos.get("sub", None)
-    logger.debug("user's issuer is: %s", user_infos["iss"])
-    iss = user_infos.get("iss", None)
+    sub = claims.get("sub")
+    iss = claims.get("iss")
+    if not sub or not iss:
+        raise HTTPException(status_code=401, detail="Token missing sub/iss")
+
+    eduperson_entitlement = None
+    preferred_username = None
     if mapping == "VO":
-        logger.debug(
-            "User's eduperson entitlements are %s", user_infos["eduperson_entitlement"]
-        )
-        eduperson_entitlement = user_infos.get("eduperson_entitlement", None)
-    else:
-        eduperson_entitlement = None
+        eduperson_entitlement = claims.get("eduperson_entitlement")
+    elif mapping == "KEYCLOAK":
+        preferred_username = claims.get("preferred_username")
 
-    if mapping == "KEYCLOAK":
-        logger.debug(
-            "User's 'preferred_username' is %s", user_infos["preferred_username"]
-        )
-        preferred_username = user_infos.get("preferred_username", None)
-    else:
-        preferred_username = None
-
-    if not sub:
-        # if there is no sub, user can not be authenticated
-        raise HTTPException(status_code=403)
+    logger.info("authenticated sub=%s iss=%s user=%s", sub, iss, preferred_username)
 
     # user is valid, so check if a storm instance is running for this sub
     redirect_host, redirect_port, local_user = await storm_webdav_state(
