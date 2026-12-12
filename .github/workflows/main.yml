@@ -257,6 +257,16 @@ jobs:
             robot_file: keycloak-mapping-tests.robot
             teapot_mode: KEYCLOAK
             teapot_image: ghcr.io/intertwin-eu/teapot:latest
+          - suite: keycloak-offline-verification
+            robot_file: keycloak-mapping-tests.robot
+            teapot_mode: KEYCLOAK
+            teapot_offline_verification: "true"
+            teapot_image: ghcr.io/intertwin-eu/teapot:latest
+          - suite: keycloak-required-entitlements
+            robot_file: keycloak-entitlement-tests.robot
+            teapot_mode: KEYCLOAK
+            teapot_required_entitlements: "urn:example:group:not-held-by-test-users"
+            teapot_image: ghcr.io/intertwin-eu/teapot:latest
           - suite: debian-packaging
             robot_file: debian-tests.robot
             teapot_mode: FILE
@@ -284,6 +294,8 @@ jobs:
           password: ${{ secrets.TOKEN }}
         env:
           TEAPOT_MODE: ${{ matrix.teapot_mode }}
+          TEAPOT_OFFLINE_VERIFICATION: ${{ matrix.teapot_offline_verification || 'false' }}
+          TEAPOT_REQUIRED_ENTITLEMENTS: ${{ matrix.teapot_required_entitlements || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
